@@ -670,25 +670,84 @@ fn bracketed(s: &str) -> Option<String> {
     Some(s[a + 1..a + b].to_string())
 }
 
+fn command_stdout(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(cmd).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// `uname -sr`, for a host with no `/proc/sys/kernel/osrelease`.
+fn uname_kernel() -> Option<String> {
+    command_stdout("uname", &["-sr"])
+}
+
+/// `sw_vers` text into `(product, build)`. Product is "macOS 27.0.1".
+pub fn parse_sw_vers(text: &str) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut version = None;
+    let mut build = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "ProductName" => name = Some(value.to_string()),
+            "ProductVersion" => version = Some(value.to_string()),
+            "BuildVersion" => build = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    let distro = match (name, version) {
+        (Some(n), Some(v)) => Some(format!("{n} {v}")),
+        (Some(n), None) => Some(n),
+        (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    (distro, build)
+}
+
 fn kernel_info() -> KernelInfo {
     let mut k = KernelInfo {
         arch: std::env::consts::ARCH,
         cpus: std::thread::available_parallelism().map_or(0, |n| n.get()),
         ..Default::default()
     };
-    k.release = read_trim("/proc/sys/kernel/osrelease");
+    k.release = read_trim("/proc/sys/kernel/osrelease").or_else(uname_kernel);
     k.build = read_trim("/proc/sys/kernel/version");
     k.distro = read("/etc/os-release").and_then(|t| {
         t.lines()
             .find_map(|l| l.strip_prefix("PRETTY_NAME="))
             .map(|v| v.trim_matches('"').to_string())
     });
+    // macOS has neither file. `sw_vers` supplies the product and the build.
+    if k.distro.is_none() {
+        if let Some(text) = command_stdout("sw_vers", &[]) {
+            let (distro, build) = parse_sw_vers(&text);
+            k.distro = distro;
+            if k.build.is_none() {
+                k.build = build;
+            }
+        }
+    }
     k.cpu = read("/proc/cpuinfo").and_then(|t| {
         t.lines()
             .find(|l| l.starts_with("model name"))
             .and_then(|l| l.split_once(':'))
             .map(|(_, v)| v.split_whitespace().collect::<Vec<_>>().join(" "))
     });
+    if k.cpu.is_none() {
+        k.cpu = command_stdout("sysctl", &["-n", "machdep.cpu.brand_string"])
+            .filter(|s| !s.is_empty())
+            .or_else(|| command_stdout("sysctl", &["-n", "hw.model"]));
+    }
     if let Some(text) = read("/proc/modules") {
         k.modules = parse_modules(&text);
         for m in &mut k.modules {
@@ -955,6 +1014,20 @@ pub fn fmt_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_release_is_not_blank() {
+        assert!(kernel_info().release.is_some());
+    }
+
+    #[test]
+    fn sw_vers_names_the_product_and_the_build() {
+        let (distro, build) =
+            parse_sw_vers("ProductName:\tmacOS\nProductVersion:\t27.0.1\nBuildVersion:\t26A434\n");
+        assert_eq!(distro.as_deref(), Some("macOS 27.0.1"));
+        assert_eq!(build.as_deref(), Some("26A434"));
+        assert_eq!(parse_sw_vers("").0, None);
+    }
 
     #[test]
     fn arch_and_core_tables() {

@@ -804,6 +804,9 @@ pub fn detect_models() -> Vec<DetectedModel> {
                 m.port = Some(port);
             }
         }
+        if m.path.is_none() && m.engine == "rapid_mlx" {
+            m.path = cached_snapshot(&m.name);
+        }
         if let Some(path) = m.path.clone() {
             // A containerized server reports the model path as seen from
             // its own mount namespace (e.g. /model); re-anchor it through
@@ -1783,6 +1786,16 @@ pub fn parse_v1_models_json(body: &str) -> Option<(String, Option<String>, Optio
     Some((id, root, max_len, owned_by))
 }
 
+/// The cached snapshot for a repo id or a server alias, searching every hub root.
+fn cached_snapshot(name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    hf_hub_roots()
+        .into_iter()
+        .find_map(|hub| hf_hub_snapshot(&hub, &[name]))
+}
+
 /// Hugging Face hub cache roots to search for a repo snapshot.
 fn hf_hub_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -2202,6 +2215,10 @@ pub async fn probe_endpoint(
         None if saw_vllm_metrics => format!("vllm-{port}"),
         None => return None,
     };
+
+    if model_path.is_none() {
+        model_path = cached_snapshot(&final_name);
+    }
 
     let mut resolved_path = model_path.clone();
     let mut gguf_info = None;

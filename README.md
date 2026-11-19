@@ -1140,7 +1140,9 @@ Rapid-MLX exposes three endpoints the dashboard uses:
   total.
 - **`GET /v1/models`** — context window (`context_window` or
   `context_length`), used to fill the context panel when the command line
-  omits `--context`.
+  omits `--context`. A repo id with no local path is resolved in the
+  Hugging Face cache, and that snapshot's safetensors headers fill the
+  memory pipeline's tensor table.
 
 The expert panel stays `simulated`: Rapid-MLX does not currently export
 per-expert routing data, so expert routing is not available from this server.

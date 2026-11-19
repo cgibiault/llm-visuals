@@ -224,13 +224,28 @@ fn read_proc(pid: u32, s: &mut HostSample) {
     }
 }
 
-/// No /proc: memory from the OS. System-wide disk reads, page cache, page
-/// faults and file-backed RSS have no portable source and stay unknown.
+/// No /proc: memory from the OS, disk reads from the physical disks.
+/// Page cache, page faults and file-backed RSS still have no portable source.
 #[cfg(not(target_os = "linux"))]
 fn read_system(base: &mut HostSample, sys: &mut sysinfo::System) {
     sys.refresh_memory();
     base.mem_total_bytes = Some(sys.total_memory());
     base.mem_available_bytes = Some(sys.available_memory());
+    base.disk_read_bytes = disk_read_bytes();
+}
+
+/// Bytes read since boot, counting each physical disk once. APFS volumes on
+/// one SSD report the same `IOBlockStorageDriver` total, so identical
+/// counters are one disk, not several.
+#[cfg(not(target_os = "linux"))]
+fn disk_read_bytes() -> Option<u64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let totals: Vec<u64> = disks
+        .list()
+        .iter()
+        .map(|d| d.usage().total_read_bytes)
+        .collect();
+    unique_disk_read_bytes(&totals)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -370,6 +385,22 @@ fn status_kb(txt: &str, key: &str) -> Option<u64> {
         .map(|kb| kb * 1024)
 }
 
+/// Sum of distinct non-zero disk-read totals. Equal totals are one physical
+/// disk reported through several volumes.
+pub fn unique_disk_read_bytes(totals: &[u64]) -> Option<u64> {
+    let mut seen: Vec<u64> = Vec::new();
+    for &n in totals {
+        if n > 0 && !seen.contains(&n) {
+            seen.push(n);
+        }
+    }
+    if seen.is_empty() {
+        None
+    } else {
+        Some(seen.into_iter().fold(0, u64::saturating_add))
+    }
+}
+
 fn parse_meminfo(txt: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
     (
         status_kb(txt, "MemTotal:"),
@@ -381,6 +412,19 @@ fn parse_meminfo(txt: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn this_host_reports_disk_reads() {
+        assert!(disk_read_bytes().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn identical_disk_totals_count_once() {
+        assert_eq!(unique_disk_read_bytes(&[0, 0]), None);
+        assert_eq!(unique_disk_read_bytes(&[100, 100, 100]), Some(100));
+        assert_eq!(unique_disk_read_bytes(&[100, 40]), Some(140));
+    }
 
     #[test]
     fn dmon_rows() {

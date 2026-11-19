@@ -23,7 +23,7 @@ regex = "1"
 
 # No /proc outside Linux: process list, argv and per-process I/O come from here.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system", "disk"] }
 
 # Distributed binaries: one codegen unit and cross-crate inlining, with the
 # debug symbols dropped. Unwinding stays on because the guard that leaves the
