@@ -528,37 +528,39 @@ async fn poll_server(
                     .await
                     .unwrap_or(0);
             }
-            // Prefer /v1/status for live progress, fall back to /metrics.
             let status = rapid_mlx::poll_v1_status(&model.host, port, &auth).await;
             if let Some(sb) = status {
                 misses = 0;
-                let mut stats = tracker.observe(&sb, ctx);
-                stats.spec_types = if sb
-                    .rows
-                    .iter()
-                    .any(|r| r.completion_tokens > 0 && r.prompt_tokens > 0 && r.phase == "generation")
-                {
-                    "mtp".into()
-                } else {
-                    "".into()
-                };
+                let scrape = rapid_mlx::poll_metrics(&model.host, port, &auth).await;
+                let stats = tracker.observe(&sb, ctx, &scrape);
                 let _ = live_tx.try_send((pid, stats));
-                // Spec metrics from /metrics.
-                if let Some(scrape) = rapid_mlx::poll_metrics(&model.host, port, &auth).await {
-                    if let Some(sp) = tracker.observe_spec(&scrape) {
-                        let _ = spec_tx.try_send((pid, sp));
-                    }
+                if let Some(sp) = tracker.observe_spec(&scrape.unwrap_or_default()) {
+                    let _ = spec_tx.try_send((pid, sp));
                 }
             } else {
-                misses = misses.saturating_add(1);
-                if misses == 3 {
-                    let denied = observe::auth_refusal(&model.host, port, &auth, "/v1/status").await;
-                    let stats = LiveStats {
-                        ctx_max: ctx,
-                        auth_denied: denied,
-                        ..Default::default()
-                    };
+                // /v1/status refused or missing: fall back to /metrics alone.
+                let scrape = rapid_mlx::poll_metrics(&model.host, port, &auth).await;
+                if let Some(s) = scrape {
+                    misses = 0;
+                    let mut stats = tracker.observe_metrics(&s);
+                    stats.ctx_max = ctx;
                     let _ = live_tx.try_send((pid, stats));
+                    if let Some(sp) = tracker.observe_spec(&s) {
+                        let _ = spec_tx.try_send((pid, sp));
+                    }
+                } else {
+                    // Both endpoints failed: increment misses, slow down after 3.
+                    misses = misses.saturating_add(1);
+                    if misses == 3 {
+                        let denied =
+                            observe::auth_refusal(&model.host, port, &auth, "/v1/status").await;
+                        let stats = LiveStats {
+                            ctx_max: ctx,
+                            auth_denied: denied,
+                            ..Default::default()
+                        };
+                        let _ = live_tx.try_send((pid, stats));
+                    }
                 }
             }
             let delay = if misses >= 3 {

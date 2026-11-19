@@ -1113,20 +1113,26 @@ or `--drafter`) fills the speculative panel from `mtp_drafted_total` and
 
 [Rapid-MLX](https://github.com/rapid-labs/rapid-mlx) is detected from
 `rapid-mlx serve` or `rmlx serve` (port 8000 when `--port` is absent), or
-selected with `--endpoint http://127.0.0.1:8000`, which recognises it from
-`rapid-mlx` keywords. The model name and context come from its own
-command-line parsing.
+selected with `--endpoint http://127.0.0.1:8000`, which recognises a
+`/metrics` body containing `rapid_mlx_completion_tokens_total`. The model
+name is the token after `serve` (`rapid-mlx serve qwen3.5-4b-4bit`).
+Context comes from `/v1/models` when the command line has no context flag.
 
 Rapid-MLX exposes three endpoints the dashboard uses:
 
 - **`GET /v1/status`** — preferred source of live progress. Each row carries
   `request_id`, `phase` (`generation` or `prefill`), `prompt_tokens`,
-  `completion_tokens`, `cached_tokens`, and `ttft_s`. The dashboard picks the
-  generation row first (prefill row as fallback) and reports its per-request
-  throughput, TTFT, cache hit, and request log entries.
-- **`GET /metrics`** — Prometheus text under `rapid_mlx:` names. Token and
-  timing counters fill the speculative acceptance panel (MTP drafting:
-  `draft_tokens`, `accepted`, `verify_steps`).
+  `completion_tokens`, `cached_tokens`, and `ttft_s` (JSON null while queued
+  or before the first token). The dashboard picks the generation row first
+  (prefill row as fallback) and reports its per-request throughput, TTFT, cache
+  hit, and request log entries. An idle server returns `requests: []` — not
+  an error — so the panel shows `processing: false` without back-off.
+- **`GET /metrics`** — plain Prometheus text (`rapid_mlx_completion_tokens_total`,
+  `rapid_mlx_suffix_decode_*`, no namespace prefix). Token and timing counters
+  fill the speculative acceptance panel (MTP drafting: `draft_tokens`,
+  `accepted`, `verify_steps`). When `/v1/status` refuses or is missing, the
+  poller falls back to `/metrics` and reports tokens generated since that
+  fallback started, not the server's lifetime total.
 - **`GET /v1/models`** — context window (`context_window` or
   `context_length`), used to fill the context panel when the command line
   omits `--context`.

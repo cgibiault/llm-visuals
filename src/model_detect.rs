@@ -1297,6 +1297,11 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
         i += 1;
     }
 
+    if parsed.engine == "rapid_mlx" {
+        if let Some(name) = crate::rapid_mlx::serve_model_name(cmdline) {
+            parsed.name = name;
+        }
+    }
     if parsed.name.is_empty() {
         parsed.name = Path::new(process_name)
             .file_name()
@@ -2135,6 +2140,8 @@ pub async fn probe_endpoint(
             }
         } else if body.contains("llamacpp:") {
             engine = "llama.cpp".to_string();
+        } else if body.contains("rapid_mlx_completion_tokens_total") {
+            engine = "rapid_mlx".to_string();
         } else if body.contains("sglang:") {
             engine = "sglang".to_string();
         }
@@ -2354,6 +2361,22 @@ mod tests {
             "tensorfold-nati",
             "tensorfold-native pull TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP"
         ));
+    }
+
+    #[test]
+    fn rapid_mlx_launch_uses_the_serve_model() {
+        let cmd = "rapid-mlx serve qwen3.5-4b-4bit --port 8000";
+        assert!(super::looks_like_llm("rapid-mlx", cmd));
+        let model = super::parse_cmdline("rapid-mlx", cmd);
+        assert_eq!(model.engine, "rapid_mlx");
+        assert_eq!(model.name, "qwen3.5-4b-4bit");
+        assert_eq!(model.port, Some(8000));
+
+        // `python -m` must not become the model name.
+        let py = super::parse_cmdline("python", "python -m rapid_mlx serve qwen3.5-4b-4bit");
+        assert_eq!(py.engine, "rapid_mlx");
+        assert_eq!(py.name, "qwen3.5-4b-4bit");
+        assert_eq!(py.port, Some(8000));
     }
 
     #[test]
