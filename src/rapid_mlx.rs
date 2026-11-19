@@ -1,9 +1,10 @@
 //! Rapid-MLX's native server (`rapid-mlx serve REPO` or `rmlx serve REPO`).
 //!
 //! `/metrics` is plain Prometheus text (no namespace prefix). Token counters
-//! there are lifetime totals: the speculative panel reads the suffix-decode
-//! series, and a refused `/v1/status` falls back to the growth since the
-//! first scrape. `/v1/status` holds per-request
+//! there are lifetime totals. MTP drafting is `rapid_mlx_spec_decode_*`
+//! (`method="mtp"`). The older suffix-decode series still fills the same
+//! panel when those MTP counters are zero. A refused `/v1/status` falls
+//! back to the growth since the first scrape. `/v1/status` holds per-request
 //! entries under the `requests` key
 //! (`request_id`, `phase`, `prompt_tokens`, `completion_tokens`,
 //! `cached_tokens`, `ttft_s` — JSON null while queued or before the first
@@ -37,7 +38,11 @@ pub fn serve_model_name(cmdline: &str) -> Option<String> {
                     let flag = tok.split('=').next().unwrap_or(tok);
                     if matches!(
                         flag,
-                        "--port" | "--host" | "--api-key" | "--api-key-file" | "--served-model-name"
+                        "--port"
+                            | "--host"
+                            | "--api-key"
+                            | "--api-key-file"
+                            | "--served-model-name"
                     ) {
                         if !tok.contains('=') {
                             i += 1;
@@ -70,23 +75,55 @@ pub fn is_server(cmdline: &str) -> bool {
     }
 }
 
-/// One `/metrics` scrape: the unlabelled token counters and the
-/// suffix-decode series (`rapid_mlx_suffix_decode_*`).
+/// One `/metrics` scrape: the unlabelled token counters, the MTP series
+/// (`rapid_mlx_spec_decode_*`), and the older suffix-decode series.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Scrape {
     pub completion_tokens_total: u64,
     pub prompt_tokens_total: u64,
+    pub spec_decode_attempts_total: u64,
+    pub spec_decode_accepts_total: u64,
+    pub spec_decode_verify_calls_total: u64,
+    /// Deepest `depth` label on `rapid_mlx_spec_decode_drafted_by_depth_total`
+    /// that has drafted at least once. Zero when that series is absent.
+    pub spec_depth: usize,
     pub suffix_decode_draft_tokens_proposed_total: u64,
     pub suffix_decode_draft_tokens_accepted_total: u64,
     pub suffix_decode_verify_steps_total: u64,
 }
 
+/// `depth="3"` (or `depth=3`) from a Prometheus label set. `None` when the
+/// key is absent or not an integer.
+fn label_u64(head: &str, key: &str) -> Option<u64> {
+    let labels = head.split_once('{')?.1.trim_end_matches('}');
+    for part in labels.split(',') {
+        let (k, v) = part.split_once('=')?;
+        if k.trim() == key {
+            return v.trim().trim_matches('"').parse().ok();
+        }
+    }
+    None
+}
+
+/// `"mtp"` once either drafting series has proposed a token. Suffix decoding
+/// keeps that label so an older server still lights the MTP panel.
+fn spec_types_of(scrape: &Scrape) -> String {
+    if scrape.spec_decode_attempts_total > 0 || scrape.suffix_decode_draft_tokens_proposed_total > 0
+    {
+        "mtp".to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Parse `/metrics`. `None` unless it carries Rapid-MLX counter names,
 /// so other servers' `/metrics` (tensorfold, vLLM, etc.) never match.
 ///
-/// Rapid-MLX emits plain Prometheus names (no `rapid_mlx:` prefix). The
-/// suffix-decode series carry labels like `{family="…",method="suffix"}`
-/// so the head must be split on `{` before matching.
+/// Rapid-MLX emits plain Prometheus names (no `rapid_mlx:` prefix).
+/// Labelled series (`{family="…",method="mtp"}` or `method="suffix"`) are
+/// split on `{` before the name is matched. MTP attempts, accepts, and
+/// verify calls are summed across families. Draft depth is the deepest
+/// `depth` label that has a non-zero count.
 pub fn parse_metrics(body: &str) -> Option<Scrape> {
     let mut s = Scrape::default();
     let mut saw_completion = false;
@@ -108,6 +145,23 @@ pub fn parse_metrics(body: &str) -> Option<Scrape> {
                 saw_completion = true;
             }
             "rapid_mlx_prompt_tokens_total" => s.prompt_tokens_total = count,
+            "rapid_mlx_spec_decode_attempts_total" => {
+                s.spec_decode_attempts_total = s.spec_decode_attempts_total.saturating_add(count);
+            }
+            "rapid_mlx_spec_decode_accepts_total" => {
+                s.spec_decode_accepts_total = s.spec_decode_accepts_total.saturating_add(count);
+            }
+            "rapid_mlx_spec_decode_verify_calls_total" => {
+                s.spec_decode_verify_calls_total =
+                    s.spec_decode_verify_calls_total.saturating_add(count);
+            }
+            "rapid_mlx_spec_decode_drafted_by_depth_total" => {
+                if count > 0 {
+                    if let Some(depth) = label_u64(head, "depth") {
+                        s.spec_depth = s.spec_depth.max(depth as usize);
+                    }
+                }
+            }
             "rapid_mlx_suffix_decode_draft_tokens_proposed_total" => {
                 s.suffix_decode_draft_tokens_proposed_total = count
             }
@@ -156,9 +210,18 @@ pub fn parse_status(body: &str) -> Option<StatusBody> {
         let Some(id) = row.get("request_id").and_then(|x| x.as_str()) else {
             continue;
         };
-        let prompt = row.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-        let completion = row.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-        let cached = row.get("cached_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        let prompt = row
+            .get("prompt_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0) as usize;
+        let completion = row
+            .get("completion_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0) as usize;
+        let cached = row
+            .get("cached_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0) as usize;
         // ttft_s can be JSON null (queued or prefill before the first token)
         let ttft = row.get("ttft_s").and_then(|x| x.as_f64());
         requests.push(StatusRequest {
@@ -171,14 +234,8 @@ pub fn parse_status(body: &str) -> Option<StatusBody> {
         });
     }
     Some(StatusBody {
-        num_running: v
-            .get("num_running")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0) as usize,
-        num_waiting: v
-            .get("num_waiting")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0) as usize,
+        num_running: v.get("num_running").and_then(|n| n.as_u64()).unwrap_or(0) as usize,
+        num_waiting: v.get("num_waiting").and_then(|n| n.as_u64()).unwrap_or(0) as usize,
         requests,
     })
 }
@@ -223,8 +280,14 @@ pub struct Tracker {
 impl Tracker {
     /// Returns one `LiveStats` from the focused status row, or a default
     /// when no row is focused (idle).  `scrape` is the latest `/metrics`
-    /// — used only to set `spec_types` when suffix-decode counters are present.
-    pub fn observe(&mut self, status: &StatusBody, ctx: usize, scrape: &Option<Scrape>) -> LiveStats {
+    /// — used only to set `spec_types` and `spec_depth` when drafting
+    /// counters are present.
+    pub fn observe(
+        &mut self,
+        status: &StatusBody,
+        ctx: usize,
+        scrape: &Option<Scrape>,
+    ) -> LiveStats {
         let n_slots = status.num_running + status.num_waiting;
         let slots_busy = status
             .requests
@@ -244,14 +307,9 @@ impl Tracker {
             let is_processing = is_generation || is_prefill;
             let id_task = stable_request_hash(&row.request_id);
 
-            // spec_types: "mtp" only when suffix-decode counters show actual
-            // drafting (draft_tokens_proposed > 0 and draft_tokens_accepted > 0
-            // in the scrape), not from the generation row heuristic.
-            // "mtp" only when suffix-decode counters show actual drafting.
-            let spec_types = scrape
+            let (spec_types, spec_depth) = scrape
                 .as_ref()
-                .filter(|s| s.suffix_decode_draft_tokens_proposed_total > 0)
-                .map(|_| "mtp".to_string())
+                .map(|s| (spec_types_of(s), s.spec_depth))
                 .unwrap_or_default();
 
             // Save the focused row so the idle case can replay it with
@@ -269,6 +327,7 @@ impl Tracker {
                 cache_tokens: row.cached_tokens,
                 processing: is_processing,
                 spec_types,
+                spec_depth,
                 id_task,
                 n_slots,
                 slots_busy,
@@ -280,10 +339,9 @@ impl Tracker {
 
         // No focused row — idle.  Reuse the last focused row so the log
         // keeps prompt_tokens and cache_tokens on the finished request.
-        let spec_types = scrape
+        let (spec_types, spec_depth) = scrape
             .as_ref()
-            .filter(|s| s.suffix_decode_draft_tokens_proposed_total > 0)
-            .map(|_| "mtp".to_string())
+            .map(|s| (spec_types_of(s), s.spec_depth))
             .unwrap_or_default();
         if let Some(ref row) = self.last_focused {
             LiveStats {
@@ -292,6 +350,7 @@ impl Tracker {
                 n_slots,
                 slots_busy,
                 spec_types,
+                spec_depth,
                 prompt_tokens: row.prompt_tokens,
                 cache_tokens: row.cached_tokens,
                 id_task: stable_request_hash(&row.request_id),
@@ -307,6 +366,7 @@ impl Tracker {
                 n_slots,
                 slots_busy,
                 spec_types,
+                spec_depth,
                 ..Default::default()
             }
         }
@@ -322,9 +382,8 @@ impl Tracker {
         let total = scrape.completion_tokens_total;
         let decoded = total.saturating_sub(base) as usize;
         let processing = total > base;
-        let spec_types = (scrape.suffix_decode_draft_tokens_proposed_total > 0)
-            .then(|| "mtp".to_string())
-            .unwrap_or_default();
+        let spec_types = spec_types_of(scrape);
+        let spec_depth = scrape.spec_depth;
         if !processing {
             if let Some(row) = &self.last_focused {
                 return LiveStats {
@@ -332,6 +391,7 @@ impl Tracker {
                     decoded_present: true,
                     processing: false,
                     spec_types,
+                    spec_depth,
                     prompt_tokens: row.prompt_tokens,
                     cache_tokens: row.cached_tokens,
                     ttft_secs: row.ttft_s.unwrap_or(0.0),
@@ -345,25 +405,36 @@ impl Tracker {
             decoded_present: true,
             processing,
             spec_types,
+            spec_depth,
             id_task: if processing { 1 } else { 0 },
             ..Default::default()
         }
     }
 
-    /// Sends cumulative suffix-decode counters on every poll (including when
-    /// they did not move), matching how TensorFold, llama.cpp, and vLLM
-    /// send them. The dashboard's `SpecStats::observe` subtracts the
-    /// previous cumulative from the current to derive per-window deltas.
+    /// Sends cumulative draft counters on every poll (including when they
+    /// did not move), matching how TensorFold, llama.cpp, and vLLM send
+    /// them. MTP attempts lead; suffix-decode proposals are added when that
+    /// older series is the one that moved. The dashboard's
+    /// `SpecStats::observe` subtracts the previous cumulative from the
+    /// current to derive per-window deltas.
     pub fn observe_spec(&mut self, current: &Scrape) -> Option<SpecMetrics> {
-        if current.suffix_decode_draft_tokens_proposed_total == 0 {
+        let draft = current
+            .spec_decode_attempts_total
+            .saturating_add(current.suffix_decode_draft_tokens_proposed_total);
+        if draft == 0 {
             return None;
         }
-        // First poll — return cumulative values directly.
-        // Subsequent polls — send the current cumulative counters unchanged.
+        // Cumulative totals, both paths. The dashboard subtracts the
+        // previous sample. A server that is drafting with MTP and also
+        // reporting suffix steps contributes both.
         Some(SpecMetrics {
-            draft_tokens: current.suffix_decode_draft_tokens_proposed_total,
-            accepted: current.suffix_decode_draft_tokens_accepted_total,
-            verify_steps: current.suffix_decode_verify_steps_total,
+            draft_tokens: draft,
+            accepted: current
+                .spec_decode_accepts_total
+                .saturating_add(current.suffix_decode_draft_tokens_accepted_total),
+            verify_steps: current
+                .spec_decode_verify_calls_total
+                .saturating_add(current.suffix_decode_verify_steps_total),
             n_decode: current.completion_tokens_total,
             tokens_predicted: current.completion_tokens_total,
             busy_secs: 0.0,
@@ -415,8 +486,14 @@ mod tests {
         )
     }
 
-    fn two_rows_status(gen_id: &str, gen_prompt: usize, gen_comp: usize,
-                       pf_id: &str, pf_prompt: usize, pf_cached: usize) -> String {
+    fn two_rows_status(
+        gen_id: &str,
+        gen_prompt: usize,
+        gen_comp: usize,
+        pf_id: &str,
+        pf_prompt: usize,
+        pf_cached: usize,
+    ) -> String {
         format!(
             r#"{{"num_running":1,"num_waiting":1,
               "requests":[{{"request_id":"{gen_id}",
@@ -504,7 +581,10 @@ mod tests {
         // The request is in current (not finished), history is empty
         // because no poll has processing=false.
         assert!(perf.current.is_some());
-        assert_eq!(perf.current.as_ref().unwrap().id_task, stable_request_hash("req-42"));
+        assert_eq!(
+            perf.current.as_ref().unwrap().id_task,
+            stable_request_hash("req-42")
+        );
     }
 
     #[test]
@@ -572,6 +652,38 @@ mod tests {
     }
 
     #[test]
+    fn mtp_spec_decode_counters_light_the_panel_when_suffix_is_zero() {
+        let body = "\
+rapid_mlx_completion_tokens_total 4800\n\
+rapid_mlx_spec_decode_attempts_total{family=\"qwen3.8-27b-4bit\",method=\"mtp\"} 3603\n\
+rapid_mlx_spec_decode_accepts_total{family=\"qwen3.8-27b-4bit\",method=\"mtp\"} 2955\n\
+rapid_mlx_spec_decode_verify_calls_total{family=\"qwen3.8-27b-4bit\",method=\"mtp\"} 1355\n\
+rapid_mlx_spec_decode_drafted_by_depth_total{family=\"qwen3.8-27b-4bit\",method=\"mtp\",depth=\"1\"} 1355\n\
+rapid_mlx_spec_decode_drafted_by_depth_total{family=\"qwen3.8-27b-4bit\",method=\"mtp\",depth=\"2\"} 1319\n\
+rapid_mlx_spec_decode_drafted_by_depth_total{family=\"qwen3.8-27b-4bit\",method=\"mtp\",depth=\"3\"} 516\n\
+rapid_mlx_suffix_decode_draft_tokens_proposed_total{family=\"qwen3.8-27b-4bit\",method=\"suffix\"} 0\n\
+rapid_mlx_suffix_decode_verify_steps_total{family=\"qwen3.8-27b-4bit\",method=\"suffix\"} 0\n";
+        let scrape = parse_metrics(body).expect("metrics");
+        assert_eq!(scrape.spec_decode_attempts_total, 3603);
+        assert_eq!(scrape.spec_decode_accepts_total, 2955);
+        assert_eq!(scrape.spec_decode_verify_calls_total, 1355);
+        assert_eq!(scrape.spec_depth, 3);
+        assert_eq!(scrape.suffix_decode_draft_tokens_proposed_total, 0);
+
+        let mut t = Tracker::default();
+        let status = parse_status(&generation_status("req-1", 11069, 1899, 6080)).expect("status");
+        let live = t.observe(&status, 262144, &Some(scrape.clone()));
+        assert_eq!(live.spec_types, "mtp");
+        assert_eq!(live.spec_depth, 3);
+
+        let spec = t.observe_spec(&scrape).expect("spec");
+        assert_eq!(spec.draft_tokens, 3603);
+        assert_eq!(spec.accepted, 2955);
+        assert_eq!(spec.verify_steps, 1355);
+        assert_eq!(spec.tokens_predicted, 4800);
+    }
+
+    #[test]
     fn status_401_sets_auth_denied() {
         let body = r#"{"status":"error","message":"Unauthorized"}"#;
         assert!(parse_status(body).is_none());
@@ -605,9 +717,7 @@ mod tests {
     fn parse_status_empty_requests_returns_idle() {
         // Empty requests = healthy idle, not None — lets the poller send
         // processing: false without incrementing misses.
-        let s = parse_status(
-            r#"{"num_running":0,"num_waiting":0,"requests":[]}"#
-        ).expect("status");
+        let s = parse_status(r#"{"num_running":0,"num_waiting":0,"requests":[]}"#).expect("status");
         assert_eq!(s.num_running, 0);
         assert_eq!(s.num_waiting, 0);
         assert!(s.requests.is_empty());
@@ -663,8 +773,8 @@ mod tests {
         let idle = parse_status(idle_body).expect("status");
         let s2 = t.observe(&idle, 65536, &None);
         assert!(!s2.processing);
-        assert_eq!(s2.prompt_tokens, 1000);  // carried from last focused
-        assert_eq!(s2.cache_tokens, 200);    // carried from last focused
+        assert_eq!(s2.prompt_tokens, 1000); // carried from last focused
+        assert_eq!(s2.cache_tokens, 200); // carried from last focused
         assert_eq!(s2.id_task, stable_request_hash("req-42"));
         assert_eq!(s2.decoded, 500);
         assert_eq!(s2.n_slots, 0);

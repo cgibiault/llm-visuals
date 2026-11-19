@@ -1127,12 +1127,17 @@ Rapid-MLX exposes three endpoints the dashboard uses:
   (prefill row as fallback) and reports its per-request throughput, TTFT, cache
   hit, and request log entries. An idle server returns `requests: []` — not
   an error — so the panel shows `processing: false` without back-off.
-- **`GET /metrics`** — plain Prometheus text (`rapid_mlx_completion_tokens_total`,
-  `rapid_mlx_suffix_decode_*`, no namespace prefix). Token and timing counters
-  fill the speculative acceptance panel (MTP drafting: `draft_tokens`,
-  `accepted`, `verify_steps`). When `/v1/status` refuses or is missing, the
-  poller falls back to `/metrics` and reports tokens generated since that
-  fallback started, not the server's lifetime total.
+- **`GET /metrics`** — plain Prometheus text (no namespace prefix). MTP
+  drafting is `rapid_mlx_spec_decode_attempts_total`,
+  `rapid_mlx_spec_decode_accepts_total`, and
+  `rapid_mlx_spec_decode_verify_calls_total` (`method="mtp"`). Those fill
+  the speculative panel's draft, accepted, and verify counters. Depth is
+  the deepest `depth` label on `rapid_mlx_spec_decode_drafted_by_depth_total`
+  with a non-zero count. The older `rapid_mlx_suffix_decode_*` series still
+  fills the same panel when the MTP counters are zero. When `/v1/status`
+  refuses or is missing, the poller falls back to `/metrics` and reports
+  tokens generated since that fallback started, not the server's lifetime
+  total.
 - **`GET /v1/models`** — context window (`context_window` or
   `context_length`), used to fill the context panel when the command line
   omits `--context`.
