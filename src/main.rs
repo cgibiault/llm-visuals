@@ -22,6 +22,7 @@ pub mod nvdriver;
 pub mod nvml;
 mod observe;
 mod offload;
+mod rapid_mlx;
 mod ollama;
 mod perf;
 mod pipeline;
@@ -501,6 +502,57 @@ async fn poll_server(
                 misses = misses.saturating_add(1);
                 if misses == 3 {
                     let denied = observe::auth_refusal(&model.host, port, &auth, "/metrics").await;
+                    let stats = LiveStats {
+                        ctx_max: ctx,
+                        auth_denied: denied,
+                        ..Default::default()
+                    };
+                    let _ = live_tx.try_send((pid, stats));
+                }
+            }
+            let delay = if misses >= 3 {
+                poll.max(Duration::from_secs(2))
+            } else {
+                poll
+            };
+            tokio::time::sleep(delay).await;
+        }
+    }
+    if model.engine == "rapid_mlx" {
+        let mut tracker = rapid_mlx::Tracker::default();
+        let mut ctx = model.ctx_max.unwrap_or(0);
+        let mut misses = 0u32;
+        loop {
+            if ctx == 0 {
+                ctx = rapid_mlx::poll_context(&model.host, port, &auth)
+                    .await
+                    .unwrap_or(0);
+            }
+            // Prefer /v1/status for live progress, fall back to /metrics.
+            let status = rapid_mlx::poll_v1_status(&model.host, port, &auth).await;
+            if let Some(sb) = status {
+                misses = 0;
+                let mut stats = tracker.observe(&sb, ctx);
+                stats.spec_types = if sb
+                    .rows
+                    .iter()
+                    .any(|r| r.completion_tokens > 0 && r.prompt_tokens > 0 && r.phase == "generation")
+                {
+                    "mtp".into()
+                } else {
+                    "".into()
+                };
+                let _ = live_tx.try_send((pid, stats));
+                // Spec metrics from /metrics.
+                if let Some(scrape) = rapid_mlx::poll_metrics(&model.host, port, &auth).await {
+                    if let Some(sp) = tracker.observe_spec(&scrape) {
+                        let _ = spec_tx.try_send((pid, sp));
+                    }
+                }
+            } else {
+                misses = misses.saturating_add(1);
+                if misses == 3 {
+                    let denied = observe::auth_refusal(&model.host, port, &auth, "/v1/status").await;
                     let stats = LiveStats {
                         ctx_max: ctx,
                         auth_denied: denied,

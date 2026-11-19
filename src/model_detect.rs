@@ -867,7 +867,7 @@ pub fn detect_models() -> Vec<DetectedModel> {
         let has_model = m.path.is_some() || m.gguf.is_some();
         let engine_rank = match m.engine.as_str() {
             "llama.cpp" | "vllm" | "sglang" | "strata" | "maya" | "ninfer" | "tensorfold"
-            | "exllamav2" => 2,
+            | "rapid_mlx" | "exllamav2" => 2,
             "ollama" => 0,
             _ => 1,
         };
@@ -982,6 +982,7 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
         || c.split_whitespace().any(token_matches)
         || crate::strata::is_server(cmdline)
         || crate::tensorfold::is_server(cmdline)
+        || crate::rapid_mlx::is_server(cmdline)
         || names_a_model(cmdline)
 }
 
@@ -1065,6 +1066,8 @@ fn engine_from(process_name: &str, cmdline: &str) -> String {
         "ninfer".into()
     } else if blob.contains("llama-server") || blob.contains("llama.cpp") {
         "llama.cpp".into()
+    } else if crate::rapid_mlx::is_server(cmdline) {
+        "rapid_mlx".into()
     } else if blob.contains("ollama") {
         "ollama".into()
     } else if blob.contains("vllm") {
@@ -1316,6 +1319,9 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     }
     if parsed.port.is_none() && parsed.engine == "tensorfold" {
         parsed.port = Some(crate::tensorfold::DEFAULT_PORT);
+    }
+    if parsed.port.is_none() && parsed.engine == "rapid_mlx" {
+        parsed.port = Some(crate::rapid_mlx::DEFAULT_PORT);
     }
     if parsed.port.is_none() && parsed.engine == "strata" {
         parsed.port = Some(crate::strata::DEFAULT_PORT);

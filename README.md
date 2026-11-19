@@ -1109,6 +1109,31 @@ or `--drafter`) fills the speculative panel from `mtp_drafted_total` and
 `mtp_accepted_total`. With API keys on, `/metrics` needs the key
 (`--api-key-file`) unless the server runs with `--metrics-open`.
 
+### Rapid-MLX
+
+[Rapid-MLX](https://github.com/rapid-labs/rapid-mlx) is detected from
+`rapid-mlx serve` or `rmlx serve` (port 8000 when `--port` is absent), or
+selected with `--endpoint http://127.0.0.1:8000`, which recognises it from
+`rapid-mlx` keywords. The model name and context come from its own
+command-line parsing.
+
+Rapid-MLX exposes three endpoints the dashboard uses:
+
+- **`GET /v1/status`** — preferred source of live progress. Each row carries
+  `request_id`, `phase` (`generation` or `prefill`), `prompt_tokens`,
+  `completion_tokens`, `cached_tokens`, and `ttft_s`. The dashboard picks the
+  generation row first (prefill row as fallback) and reports its per-request
+  throughput, TTFT, cache hit, and request log entries.
+- **`GET /metrics`** — Prometheus text under `rapid_mlx:` names. Token and
+  timing counters fill the speculative acceptance panel (MTP drafting:
+  `draft_tokens`, `accepted`, `verify_steps`).
+- **`GET /v1/models`** — context window (`context_window` or
+  `context_length`), used to fill the context panel when the command line
+  omits `--context`.
+
+The expert panel stays `simulated`: Rapid-MLX does not currently export
+per-expert routing data, so expert routing is not available from this server.
+
 ### Ollama
 
 Nothing to configure. Current Ollama runs every loaded GGUF model in a
