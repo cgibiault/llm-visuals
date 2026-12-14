@@ -32,6 +32,7 @@ mod replay;
 mod safetensors;
 mod settings;
 mod sglang;
+mod splash;
 mod strata;
 mod tensorfold;
 mod vision;
@@ -606,6 +607,66 @@ async fn poll_server(
                 delay
             };
             tokio::time::sleep(sleep).await;
+        }
+    }
+    if model.engine == "splash" {
+        // Splash: the Python wrapper answers `/status` with everything —
+        // the per-request rows, the scheduler, the DFlash2 draft counters
+        // and the KV pages in use — so one poll feeds the live stats and
+        // the spec panel. `/metrics` (Prometheus) is the fallback when
+        // `/status` is refused; the native engine holds the Metal memory
+        // but serves no HTTP and is never attached to.
+        let mut tracker = splash::Tracker::default();
+        // The checkpoint's training limit can already be in `model.ctx_max`;
+        // the server's own window is the one on screen.
+        let mut ctx = 0usize;
+        let mut asked_ctx = false;
+        let mut misses = 0u32;
+        loop {
+            if !asked_ctx {
+                asked_ctx = true;
+                ctx = splash::poll_context(&model.host, port, &auth)
+                    .await
+                    .unwrap_or(0);
+                if ctx == 0 {
+                    ctx = model.ctx_max.unwrap_or(0);
+                }
+            }
+            if let Some(status) = splash::poll_status(&model.host, port, &auth).await {
+                misses = 0;
+                let stats = tracker.observe(&status, ctx);
+                let _ = live_tx.try_send((pid, stats));
+                if let Some(sp) = splash::spec_of_status(&status) {
+                    let _ = spec_tx.try_send((pid, sp));
+                }
+            } else if let Some(scrape) = splash::poll_metrics(&model.host, port, &auth).await {
+                // /status refused or missing: fall back to /metrics alone.
+                misses = 0;
+                let mut stats = tracker.observe_metrics(&scrape, ctx);
+                stats.ctx_max = ctx;
+                let _ = live_tx.try_send((pid, stats));
+                if let Some(sp) = splash::spec_of_scrape(&scrape) {
+                    let _ = spec_tx.try_send((pid, sp));
+                }
+            } else {
+                // Both endpoints failed: increment misses, slow down after 3.
+                misses = misses.saturating_add(1);
+                if misses == 3 {
+                    let denied = observe::auth_refusal(&model.host, port, &auth, "/status").await;
+                    let stats = LiveStats {
+                        ctx_max: ctx,
+                        auth_denied: denied,
+                        ..Default::default()
+                    };
+                    let _ = live_tx.try_send((pid, stats));
+                }
+            }
+            let delay = if misses >= 3 {
+                poll.max(Duration::from_secs(2))
+            } else {
+                poll
+            };
+            tokio::time::sleep(delay).await;
         }
     }
     if model.engine == "vllm" || model.engine == "ninfer" {

@@ -37,6 +37,10 @@ is put together.
   model's own baseline, server gone; banner, bell or desktop notification.
 - Regression flag: decode speed now vs the same model's logged week, per
   context range and on the same GPU set.
+- Splash: `/status` poller — per-request rows, DFlash2 draft acceptance (the
+  speculative panel is titled `dflash2`), KV pages in use against the context
+  bar, the prefix cache's hit ratio; `/metrics` Prometheus fallback; the
+  store's `config.json` fills layers, heads and experts.
 
 ## Ideas not yet done
 

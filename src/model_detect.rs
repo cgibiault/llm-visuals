@@ -807,6 +807,11 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if m.path.is_none() && m.engine == "rapid_mlx" {
             m.path = cached_snapshot(&m.name);
         }
+        if m.path.is_none() && m.engine == "splash" {
+            // Splash's store, not the hub cache: the converted weights
+            // live under Application Support, named by the model id.
+            m.path = crate::splash::store_dir(&m.name);
+        }
         if let Some(path) = m.path.clone() {
             // A containerized server reports the model path as seen from
             // its own mount namespace (e.g. /model); re-anchor it through
@@ -870,7 +875,7 @@ pub fn detect_models() -> Vec<DetectedModel> {
         let has_model = m.path.is_some() || m.gguf.is_some();
         let engine_rank = match m.engine.as_str() {
             "llama.cpp" | "vllm" | "sglang" | "strata" | "maya" | "ninfer" | "tensorfold"
-            | "rapid_mlx" | "exllamav2" => 2,
+            | "rapid_mlx" | "splash" | "exllamav2" => 2,
             "ollama" => 0,
             _ => 1,
         };
@@ -981,11 +986,17 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
             || t.contains("sglang.launch_server")
             || t.contains("sglang.srt.entrypoints")
     };
+    if crate::splash::is_engine(cmdline) {
+        // Splash's native engine child: holds the Metal memory but serves
+        // no HTTP. The wrapper is the process to attach to.
+        return false;
+    }
     keys.iter().any(|k| p.contains(k))
         || c.split_whitespace().any(token_matches)
         || crate::strata::is_server(cmdline)
         || crate::tensorfold::is_server(cmdline)
         || crate::rapid_mlx::is_server(cmdline)
+        || crate::splash::is_server(cmdline)
         || names_a_model(cmdline)
 }
 
@@ -1071,6 +1082,8 @@ fn engine_from(process_name: &str, cmdline: &str) -> String {
         "llama.cpp".into()
     } else if crate::rapid_mlx::is_server(cmdline) {
         "rapid_mlx".into()
+    } else if crate::splash::is_server(cmdline) {
+        "splash".into()
     } else if blob.contains("ollama") {
         "ollama".into()
     } else if blob.contains("vllm") {
@@ -1305,6 +1318,16 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
             parsed.name = name;
         }
     }
+    if parsed.engine == "splash" {
+        // `--model` is the full `OWNER/REPO:VARIANT` id, not a path: the
+        // generic arm above cut it to a file stem. The wrapper's
+        // positional argument is the directory of converted weights,
+        // whose config.json feeds the architecture panels.
+        if let Some(name) = crate::splash::serve_model_name(cmdline) {
+            parsed.name = name;
+        }
+        parsed.path = crate::splash::model_dir(cmdline);
+    }
     if parsed.name.is_empty() {
         parsed.name = Path::new(process_name)
             .file_name()
@@ -1330,6 +1353,9 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     }
     if parsed.port.is_none() && parsed.engine == "rapid_mlx" {
         parsed.port = Some(crate::rapid_mlx::DEFAULT_PORT);
+    }
+    if parsed.port.is_none() && parsed.engine == "splash" {
+        parsed.port = Some(crate::splash::DEFAULT_PORT);
     }
     if parsed.port.is_none() && parsed.engine == "strata" {
         parsed.port = Some(crate::strata::DEFAULT_PORT);
@@ -2155,6 +2181,8 @@ pub async fn probe_endpoint(
             engine = "llama.cpp".to_string();
         } else if body.contains("rapid_mlx_completion_tokens_total") {
             engine = "rapid_mlx".to_string();
+        } else if body.contains("splash_decode_tokens_per_second") {
+            engine = "splash".to_string();
         } else if body.contains("sglang:") {
             engine = "sglang".to_string();
         }
@@ -2213,11 +2241,18 @@ pub async fn probe_endpoint(
     let final_name = match model_name {
         Some(n) => n,
         None if saw_vllm_metrics => format!("vllm-{port}"),
+        // `/metrics` named the engine and `/v1/models` did not. The
+        // aggregate counters are still worth polling.
+        None if engine == "splash" => format!("splash-{port}"),
         None => return None,
     };
 
     if model_path.is_none() {
         model_path = cached_snapshot(&final_name);
+        if model_path.is_none() && engine == "splash" {
+            // Splash's store, not the hub cache.
+            model_path = crate::splash::store_dir(&final_name);
+        }
     }
 
     let mut resolved_path = model_path.clone();
