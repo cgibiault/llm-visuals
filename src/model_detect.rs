@@ -2432,6 +2432,49 @@ mod tests {
     }
 
     #[test]
+    fn splash_wrapper_is_the_splash_engine() {
+        let cmd = "/opt/homebrew/Cellar/splash/1.8.1/libexec/python/bin/python3 -u -P \
+           -m server.server /Users/chris/Library/Application Support/Splash/models/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+           --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+           --binary /opt/homebrew/Cellar/splash/1.8.1/libexec/engine/splash \
+           --port 8000 \
+           --serve-record /Users/chris/Library/Application Support/Splash/runtime/serve-8000.json";
+        assert!(super::looks_like_llm("python3", cmd));
+        let model = super::parse_cmdline("python3", cmd);
+        assert_eq!(model.engine, "splash");
+        // The full id, not the file stem the generic --model arm cuts.
+        assert_eq!(model.name, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M");
+        assert_eq!(model.port, Some(8000));
+        // The positional directory is the weights path when it exists on
+        // this machine; the spaced path must survive the join either way.
+        if let Some(p) = &model.path {
+            let s = p.to_string_lossy();
+            assert!(s.contains("Application Support"));
+            assert!(s.ends_with("Splash/models/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"));
+        }
+    }
+
+    #[test]
+    fn splash_engine_child_is_not_a_server() {
+        // The native engine holds the Metal memory but serves no HTTP;
+        // attaching to it would poll a port nothing listens on.
+        let cmd = "/opt/homebrew/Cellar/splash/1.8.1/libexec/engine/splash serve-native \
+           /Users/chris/Library/Application Support/Splash/models/.resolved/fbcd869e auto auto";
+        assert!(!super::looks_like_llm("splash", cmd));
+    }
+
+    #[test]
+    fn splash_cli_form_defaults_the_port_and_keeps_the_full_id() {
+        let cmd = "splash serve --model org/repo:UD-Q4_K_M";
+        assert!(super::looks_like_llm("splash", cmd));
+        let model = super::parse_cmdline("splash", cmd);
+        assert_eq!(model.engine, "splash");
+        assert_eq!(model.name, "org/repo:UD-Q4_K_M");
+        assert_eq!(model.port, Some(crate::splash::DEFAULT_PORT));
+        assert!(model.path.is_none());
+    }
+
+    #[test]
     fn checkpoint_config_names_its_quantization() {
         let q = |body: &str| config_quant(&serde_json::from_str(body).unwrap());
         assert_eq!(
